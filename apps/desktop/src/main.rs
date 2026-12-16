@@ -3,8 +3,12 @@
 mod fixture_tree;
 mod help_content;
 mod leftovers;
+mod navigation;
 mod picker;
 mod programs;
+mod workbench;
+
+use navigation::{module_navigation, rail_action};
 
 use std::{
     cell::RefCell,
@@ -67,6 +71,8 @@ struct SwitchModuleAction(DesktopModule);
 struct RefreshInventoryAction;
 
 struct ToggleHelpAction;
+
+struct FindProgramAction;
 
 #[derive(Clone)]
 
@@ -739,6 +745,8 @@ fn start_desktop_inventory_load_with_operation_status(
 /// clone into button handlers.
 #[derive(Clone)]
 struct DesktopExec {
+    query: Signal<String>,
+    armed: Signal<Option<String>>,
     review: leftovers::ReviewUi,
     pool: BackgroundPool,
     tasks: TaskSpawner,
@@ -747,6 +755,39 @@ struct DesktopExec {
     status: Signal<String>,
     running: Signal<bool>,
     cancel_state: Rc<RefCell<Option<Arc<AtomicBool>>>>,
+}
+
+impl DesktopExec {
+    fn refresh_inventory(&self) {
+        if self.running.with_untracked(|running| *running) || !self.review.leave_for_inventory() {
+            return;
+        }
+        self.armed.set(None);
+        start_desktop_inventory_load(
+            &self.pool,
+            &self.tasks,
+            self.data.clone(),
+            self.status.clone(),
+            self.running.clone(),
+            self.inventory_view.clone(),
+            self.cancel_state.clone(),
+        );
+    }
+
+    fn cancel_inventory(&self, language: &str) {
+        if self.review.is_open() {
+            self.review_command(leftovers::Command::Cancel, &self.armed);
+            return;
+        }
+        if self.running.with_untracked(|running| *running)
+            && let Some(token) = self.cancel_state.borrow().as_ref()
+        {
+            token.store(true, Ordering::Release);
+            // Never release the running lock ahead of this worker's completion.
+            self.status
+                .set(tr(language, "status.cancellation-requested"));
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1369,6 +1410,11 @@ fn execute_vendor_uninstall_entry(entry: &InstallEntry) -> Result<String, String
         other => other.to_string(),
     })?;
     let report = execution.vendor;
+    if report.pending_restart {
+        return Err(
+            "A restart is required. Review operation history before scanning leftovers.".into(),
+        );
+    }
     if report.cancelled {
         return Err("uninstall was cancelled".into());
     }
@@ -2907,10 +2953,10 @@ fn palette_for(theme: wcleaner_core::settings::Theme) -> ShellPalette {
             card_bg: 0x1b2733,
         },
         wcleaner_core::settings::Theme::Dark => ShellPalette {
-            content_bg: 0x161c22,
-            nav_bg: 0x0a0e12,
+            content_bg: 0x202a3c,
+            nav_bg: 0x151c2b,
             nav_text: 0xe8edf2,
-            card_bg: 0x232d38,
+            card_bg: 0x243148,
         },
         wcleaner_core::settings::Theme::HighContrast => ShellPalette {
             content_bg: 0xffffff,
@@ -3192,13 +3238,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let armed_uninstall = cx.ui.signal(None::<String>);
 
+            // Confirmation is scoped to the exact inventory and presentation
+            // the operator chose. Switching modules, hiding a target, opening
+            // Help or changing the filter cannot leave a dormant arm behind.
+            {
+                let armed = armed_uninstall.clone();
+                let module = module.clone();
+                let help = help_open.clone();
+                let query = query.clone();
+                let state = inventory_view_state.clone();
+                let owner = cx.ui.root();
+                cx.ui.bind(owner, move || {
+                    module.with(|_| ());
+                    help.with(|_| ());
+                    query.with(|_| ());
+                    state.with(|_| ());
+                    armed.set(None);
+                });
+            }
             let cancel_state = Rc::new(RefCell::new(None::<Arc<AtomicBool>>));
 
             let pool_result = BackgroundPool::new(2, 4);
             let review_revision = cx.ui.signal(0_u64);
             let exec_context = pool_result.as_ref().ok().map(|pool| {
                 Rc::new(DesktopExec {
-                    review: leftovers::ReviewUi::new(review_revision.clone(), cx.ui.signal(0.)),
+                    query: query.clone(),
+                    armed: armed_uninstall.clone(),
+                    review: leftovers::ReviewUi::new(review_revision.clone(), cx.ui.signal(0.), cx.ui.signal(0.), cx.ui.signal(0.)),
                     pool: pool.clone(),
                     tasks: cx.tasks.clone(),
                     data: desktop_data.clone(),
@@ -3221,10 +3287,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 list_scroll: cx.ui.signal(0.0_f32),
                 armed_delete: cx.ui.signal(None::<String>),
             };
-            let mut shortcut_handles: Option<(BackgroundPool, TaskSpawner)> = None;
+            let shortcut_exec = exec_context.clone();
             let refresh_control = match pool_result {
                 Ok(pool) => {
-                    shortcut_handles.replace((pool.clone(), cx.tasks.clone()));
                     let pool_retained = pool.clone();
 
                     cx.on_closed(move || drop(pool_retained));
@@ -3239,73 +3304,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         cancel_state.clone(),
                     );
 
-                    let refresh_pool = pool.clone();
-
-                    let refresh_tasks = cx.tasks.clone();
-
-                    let refresh_data = desktop_data.clone();
-
-                    let refresh_status = inventory_status.clone();
-
-                    let refresh_running = scan_running.clone();
-
-                    let refresh_cancel_state = cancel_state.clone();
-
-                    let refresh_inventory_view = inventory_view_state.clone();
-
-                    let cancel_button_state = cancel_state.clone();
-
-                    let cancel_status = inventory_status.clone();
-
-                    let cancel_running = scan_running.clone();
-
-                    let refresh_button = button()
-                        .w_full()
-                        .px(10.)
-                        .py(7.)
-                        .bg(rgb(0x1b2733))
-                        .text_color(rgb(0xf4f7fa))
-                        .child(
-                            text(wcleaner_core::resources::tr(&language, "action.refresh"))
-                                .text_size(scaled_font(14.)),
-                        )
+                    let refresh_exec = exec_context.clone();
+                    let cancel_exec = exec_context.clone();
+                    let cancel_language = language.clone();
+                    let refresh_button = rail_action(&language, "action.refresh")
                         .on_click(move || {
-                            start_desktop_inventory_load(
-                                &refresh_pool,
-                                &refresh_tasks,
-                                refresh_data.clone(),
-                                refresh_status.clone(),
-                                refresh_running.clone(),
-                                refresh_inventory_view.clone(),
-                                refresh_cancel_state.clone(),
-                            );
+                            if let Some(exec) = &refresh_exec { exec.refresh_inventory(); }
                         });
-
-                    let cancel_button = button()
-                        .w_full()
-                        .px(10.)
-                        .py(7.)
-                        .bg(rgb(0x1b2733))
-                        .text_color(rgb(0xf4f7fa))
-                        .child(text(tr(&language, "action.cancel-scan")).text_size(scaled_font(14.)))
+                    let cancel_button = rail_action(&language, "action.cancel-scan")
                         .on_click(move || {
-                            if !cancel_running.with_untracked(|running| *running) {
-                                return;
-                            }
-
-                            if let Some(token) = cancel_button_state.borrow().as_ref() {
-                                token.store(true, Ordering::Release);
-                            } else {
-                                // Process launches have no inventory scan to cancel.
-                                return;
-                            }
-
-                            cancel_running.set(false);
-
-                            cancel_status.set(wcleaner_core::resources::tr(
-        &wcleaner_core::settings::load_settings().language,
-        "status.cancellation-requested",
-    ));
+                            if let Some(exec) = &cancel_exec { exec.cancel_inventory(&cancel_language); }
                         });
 
                     column()
@@ -3322,12 +3330,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &[&error.to_string()],
     ));
 
-                    button()
-                        .w_full()
-                        .px(10.)
-                        .py(7.)
-                        .disabled(true)
-                        .child(text(tr(&language, "action.refresh-unavailable")).text_size(scaled_font(14.)))
+                    rail_action(&language, "action.refresh-unavailable").disabled(true)
                 }
             };
 
@@ -3430,15 +3433,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .expect("single-stroke module binding"),
                 );
             }
+            keymap = keymap
+                .bind(zgx::actions::KeyBinding::new(
+                    [zgx::actions::Keystroke::new(zgx::input::Key::Character(",".into()), control)],
+                    zgx::actions::Action::new(SwitchModuleAction(DesktopModule::Settings)),
+                ).expect("settings shortcut"))
+                .bind(zgx::actions::KeyBinding::new(
+                    [zgx::actions::Keystroke::new(zgx::input::Key::Character("k".into()), control)],
+                    zgx::actions::Action::new(FindProgramAction),
+                ).expect("program search shortcut"));
+            let program_search = Rc::new(RefCell::new(None::<zgx::compose::NodeHandle>));
+            let search_for_key = program_search.clone();
             let shortcut_module = module.clone();
-            let shortcut_scan_running = scan_running.clone();
-            let shortcut_cancel = cancel_state.clone();
-            let shortcut_inventory_view = inventory_view_state.clone();
-            let shortcut_data = desktop_data.clone();
-            let shortcut_status = inventory_status.clone();
+            let detailed = cx.ui.signal(false);
+            let detailed_key = detailed.clone();
+            let review_context = exec_context.clone();
+            let preferences = cx.ui.theme().clone();
+            let change_module_armed = armed_uninstall.clone();
             let review_exec = exec_context.clone();
             let review_module = module.clone();
-            let review_query = query.clone();
+            let review_help = help_open.clone();
             let review_armed = armed_uninstall.clone();
             let inventory_view_for_key = content_inventory_view.clone();
             let theme_key = theme_signal.clone();
@@ -3448,6 +3462,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
             let view = cx.render(
+                navigation::shell(
                 row()
                     .w_full()
                     .h_full()
@@ -3469,14 +3484,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if cx.phase != zgx::input::EventPhase::Bubble
                             && let Some(command) = leftovers::shortcut(&cx.event)
                             && review_module.with_untracked(|m| *m == DesktopModule::Programs)
+                            && !review_help.with_untracked(|shown| *shown)
                             && let Some(exec) = &review_exec
-                            && exec.review_command(command, &review_query, &review_armed)
+                            && exec.review_command(command, &review_armed)
                         {
                             cx.prevent_default();
                             cx.stop_propagation();
                         }
                     })
+                    .on_action(move |_: &FindProgramAction, action_cx| {
+                        // The weak handle cannot focus a stale/unmounted editor.
+                        if search_for_key.borrow().as_ref().is_some_and(zgx::compose::NodeHandle::focus) {
+                            action_cx.prevent_default();
+                            action_cx.stop_propagation();
+                        }
+                    })
                     .on_action(move |action: &SwitchModuleAction, action_cx| {
+                        change_module_armed.set(None);
                         shortcut_module.set(action.0.clone());
                         action_cx.prevent_default();
                         action_cx.stop_propagation();
@@ -3489,22 +3513,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     })
                     .on_action(move |action: &RefreshInventoryAction, action_cx| {
                         let _ = action;
-                        if let Some((pool, tasks)) = shortcut_handles.as_ref() {
-                            start_desktop_inventory_load(
-                                pool,
-                                tasks,
-                                shortcut_data.clone(),
-                                shortcut_status.clone(),
-                                shortcut_scan_running.clone(),
-                                shortcut_inventory_view.clone(),
-                                shortcut_cancel.clone(),
-                            );
+                        if let Some(exec) = &shortcut_exec {
+                            exec.refresh_inventory();
                         }
                         action_cx.prevent_default();
                         action_cx.stop_propagation();
                     })
                     .child(module_navigation(
-                        palette,
+                        cx.ui.theme().clone(),
                         module.clone(),
                         refresh_control,
                         language.clone(),
@@ -3517,16 +3533,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             (
                                 (
                                     content_module.get(),
-                                    content_query.get().to_lowercase(),
+                                    if content_module.get() == DesktopModule::Programs && !detailed_key.get() {
+                                        String::new()
+                                    } else {
+                                        content_query.get().to_lowercase()
+                                    },
                                     content_data.get(),
                                     content_status.get(),
                                     tuple_settings_status.get(),
-                                    review_revision.get(),
+                                    {
+                                        let _ = review_revision.get();
+                                        review_context.as_ref().is_some_and(|exec| exec.review.is_open())
+                                    },
                                     help_open_key.get(),
                                     tuple_diag_state.get(),
                                 ),
                                 inventory_view_for_key.get(),
-                                (theme_key.get(), system_dark_key.get()),
+                                (theme_key.get(), system_dark_key.get(), preferences.system_preferences(), detailed_key.get(), scan_running.get()),
                                 (
                                     content_trace_ui_key.detail_revision.get(),
                                     content_trace_ui_key.monitor_revision.get(),
@@ -3535,18 +3558,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ),
                             )
                         },
-                        move |((selected, search, data, status, settings_status_text, _, help_shown, diag_state_text), _, (live_theme, live_system_dark), _), _cx| {
+                        move |((selected, search, data, status, settings_status_text, reviewing, help_shown, diag_state_text), _, (live_theme, live_system_dark, prefs, table, busy), _), _cx| {
                             // Recomputed inside the reactive closure so a live
                             // theme change rethemes every content surface, not
                             // just the chrome.
-                            let palette =
-                                palette_for(resolve_live_theme(live_theme, live_system_dark));
-                            if let Some(exec) = &content_exec {
-                                if selected != DesktopModule::Programs {
-                                    exec.review.close();
-                                } else if let Some(view) = exec.review_view() {
-                                    return view;
-                                }
+                            let palette = palette_for(if prefs.increased_contrast {
+                                wcleaner_core::settings::Theme::HighContrast
+                            } else {
+                                resolve_live_theme(live_theme, live_system_dark)
+                            });
+                            if selected != DesktopModule::Programs && let Some(exec) = &content_exec {
+                                exec.review.close();
                             }
                             if help_shown {
                                 return help_content::help_panel(
@@ -3557,7 +3579,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                             }
                             match selected {
-                                DesktopModule::Programs => module_shell(
+                                DesktopModule::Programs if !table || reviewing => {
+                                    let mut ink = workbench::Ink::from(palette);
+                                    ink.still |= prefs.reduced_motion || prefs.increased_contrast;
+                                    programs::workbench(programs::Workbench {
+                                        data, query: query.clone(), state: content_inventory_view.clone(),
+                                        offset: content_offset.clone(), status, exec: content_exec.clone(),
+                                        armed: content_armed.clone(), table: detailed.clone(), language: language.clone(), ink, busy,
+                                        module: module.clone(), hidden_modules: hidden_modules.clone(),
+                                        search: program_search.clone(), reduced_transparency: prefs.reduced_transparency,
+                                    })
+                                }
+                                DesktopModule::Programs => column().w_full().h_full()
+                                    .child(row().items_center().gap(12.).px(14.).pt(10.)
+                                        .child(workbench::Ink::from(palette).action(tr(&language, "workbench.back"))
+                                        .on_click({
+                                            let detailed = detailed.clone();
+                                            let armed = content_armed.clone();
+                                            move || { armed.set(None); detailed.set(false); }
+                                        }))
+                                        .child(workbench::Ink::from(palette).action(tr(&language, if busy { "action.cancel-scan" } else { "action.refresh" }))
+                                            .disabled(content_exec.is_none())
+                                            .on_click({
+                                                let exec = content_exec.clone();
+                                                let language = language.clone();
+                                                move || if let Some(exec) = &exec {
+                                                    if busy { exec.cancel_inventory(&language); } else { exec.refresh_inventory(); }
+                                                }
+                                            })))
+                                    .child(module_shell(
                                     tr(&language, "nav.programs"),
                                     query.clone(),
                                     &status,
@@ -3578,7 +3628,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &language,
                                     ),
                                 &language
-),
+).grow().flex_basis(0.)),
 
                                 DesktopModule::Hunter => module_shell(
                                     tr(&language, "nav.hunter"),
@@ -3749,7 +3799,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .grow()
                     .flex_basis(0.)
-                    .overflow_hidden()),
+                    .overflow_hidden())),
             );
 
             if smoke {
@@ -4438,111 +4488,6 @@ fn browser_privacy_list(
             &[&rows.len().to_string()],
         )))
         .children_vec(rows)
-}
-
-fn module_navigation(
-    palette: ShellPalette,
-
-    selected: Signal<DesktopModule>,
-
-    refresh_control: View,
-
-    language: Rc<str>,
-
-    hidden_modules: Rc<Vec<String>>,
-
-    theme: Signal<wcleaner_core::settings::Theme>,
-
-    system_dark_and_help: (Signal<bool>, Signal<bool>),
-) -> View {
-    use wcleaner_core::resources::tr;
-    let (system_dark, help_open) = system_dark_and_help;
-    // (module, settings-id, resource key) in canonical tab order. Hidden
-    // modules are skipped at build time; settings is never hideable.
-    let entries: [(DesktopModule, &str, &str); 11] = [
-        (DesktopModule::Programs, "programs", "nav.programs"),
-        (DesktopModule::Hunter, "hunter", "nav.hunter"),
-        (
-            DesktopModule::WindowsApps,
-            "windows-apps",
-            "nav.windows-apps",
-        ),
-        (
-            DesktopModule::OperationHistory,
-            "history",
-            "nav.operation-history",
-        ),
-        (
-            DesktopModule::BrowserExtensions,
-            "browser-extensions",
-            "nav.browser-extensions",
-        ),
-        (
-            DesktopModule::BrowserCleaner,
-            "browser-cleaner",
-            "nav.browser-cleaner",
-        ),
-        (DesktopModule::Backups, "backups", "nav.backups"),
-        (DesktopModule::JunkFiles, "junk-files", "nav.junk-files"),
-        (DesktopModule::Tools, "windows-tools", "nav.windows-tools"),
-        (DesktopModule::Autoruns, "autoruns", "nav.autoruns"),
-        (DesktopModule::TraceLogs, "trace-logs", "nav.trace-logs"),
-    ];
-    let mut nav = column()
-        .w(220.)
-        .h_full()
-        .p(16.)
-        .gap(8.)
-        .bg(rgb(palette.nav_bg))
-        .text_color(rgb(palette.nav_text))
-        .reactive_style(move || {
-            let palette = palette_for(resolve_live_theme(theme.get(), system_dark.get()));
-            Styles::new()
-                .bg(rgb(palette.nav_bg))
-                .text_color(rgb(palette.nav_text))
-        })
-        .child(text("WCleaner").text_size(scaled_font(24.)));
-    for (module, id, key) in entries {
-        if hidden_modules.iter().any(|hidden| hidden == id) {
-            continue;
-        }
-        nav = nav.child(nav_button(selected.clone(), module, tr(&language, key)));
-    }
-    nav.child(nav_button(
-        selected,
-        DesktopModule::Settings,
-        tr(&language, "nav.settings"),
-    ))
-    .child(refresh_control)
-    .child(
-        button()
-            .w_full()
-            .px(10.)
-            .py(7.)
-            .bg(rgb(0x1b2733))
-            .text_color(rgb(0xf4f7fa))
-            .child(text(tr(&language, "action.help")).text_size(scaled_font(13.)))
-            .on_click(move || {
-                let open = help_open.get();
-                help_open.set(!open);
-            }),
-    )
-}
-
-fn nav_button(selected: Signal<DesktopModule>, module: DesktopModule, label: String) -> View {
-    // The nav rail is dark in every theme, so its chips cannot follow the
-    // zgx theme's light button tokens: style them explicitly or the white
-    // nav text is invisible on light-theme chips.
-    button()
-        .w_full()
-        .px(10.)
-        .py(7.)
-        .bg(rgb(0x1b2733))
-        .text_color(rgb(0xf4f7fa))
-        .child(text(label).text_size(scaled_font(15.)))
-        .on_click(move || {
-            selected.set(module.clone());
-        })
 }
 
 /// Personalization surface for the validated UI settings. Every change is
